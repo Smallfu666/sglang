@@ -108,9 +108,16 @@ the release. ROCm has no FA3 build, so on AMD GPUs the DiT runs the same dense
 packed attention through AITER. It is selected automatically and `fa` is
 rejected there. Ring parallelism requires FA; use Ulysses or TP on AMD.
 
-On discrete GPUs, Auto keeps all components resident when each GPU has at least
-130 GiB available at startup, as tested on H200, B300, MI325X and MI350X. Otherwise it retains
-component offload. GB10 uses the shared-memory policy in the Spark recipe below.
+On discrete GPUs, Auto keeps all components resident when the least-free GPU has
+at least 130 GiB available at startup, as tested on H200, B300, MI325X and MI350X.
+Otherwise it retains component offload. Below that threshold, eligible CUDA Auto
+configurations also stream the DiT layer by layer when the 61.7 GiB of unsharded
+DiT weights need more than 80% of that free memory (below about 77 GiB free the
+DiT streams; 80 GiB free keeps whole-component offload), while ROCm keeps
+component offload. Only the DiT streams in that offload tier; the text encoder
+stays a whole-component offload there, so a 24 GB card still needs the explicit
+text-encoder placement in the recipes below. GB10 uses the shared-memory policy
+in the Spark recipe below.
 Explicit placement overrides take precedence. Resident mode requires
 space for all weights and request activations; sequence parallelism still
 replicates weights. TP shards the DiT projections. Ulysses and Ring split the

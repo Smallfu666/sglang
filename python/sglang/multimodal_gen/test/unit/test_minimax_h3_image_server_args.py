@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Real ServerArgs normalization with simulated CUDA capacity, never GPU execution."""
 
+import json
+from types import SimpleNamespace
+
+import httpx
 import pytest
+from huggingface_hub.errors import LocalEntryNotFoundError, RemoteEntryNotFoundError
 
 from sglang.multimodal_gen.configs.pipeline_configs import minimax_h3 as video_config
 from sglang.multimodal_gen.configs.pipeline_configs import (
@@ -17,6 +22,8 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
     ModelDeploymentConfig,
 )
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
+from sglang.multimodal_gen.runtime.loader import utils as loader_utils
+from sglang.multimodal_gen.runtime.loader.utils import dit_parameter_count
 from sglang.multimodal_gen.runtime.platforms.interface import Platform, PlatformEnum
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.server_args import auto_tune as auto_tune_module
@@ -59,6 +66,7 @@ def make_server(monkeypatch, tmp_path):
         device_names=None,
         shared_memory=False,
         platform_cls=SimulatedCUDA,
+        model_path=None,
         **kwargs,
     ):
         platform = platform_cls(memory_gib, shared_memory=shared_memory)
@@ -72,7 +80,7 @@ def make_server(monkeypatch, tmp_path):
             lambda index: device_names[index] if device_names else "Simulated CUDA",
         )
         return ServerArgs(
-            model_path=str(tmp_path / "not-a-model-no-weights"),
+            model_path=model_path or str(tmp_path / "not-a-model-no-weights"),
             pipeline_config=MiniMaxH3ImagePipelineConfig()
             if config is None
             else config,
@@ -213,7 +221,8 @@ def test_edit_online_adaln_rejects_narrow_plan_and_fp32_rebuild(
 @pytest.mark.parametrize("mode", ["auto", "manual", "speed", "memory"])
 def test_image_server_modes_keep_offload_parallel_and_compile_off(make_server, mode):
     args = make_server(140, performance_mode=mode)
-    assert not args.has_layerwise_offload_components()
+    # only memory mode streams the DiT; the other modes keep the declared placement
+    assert args.has_layerwise_offload_components() == (mode == "memory")
     assert not args.use_fsdp_inference
     assert not args.enable_torch_compile
     assert not args.enable_cfg_parallel
@@ -282,6 +291,92 @@ def test_large_memory_residency_keeps_explicit_offload_overrides(
     assert offloaded.text_encoder_cpu_offload
     below_threshold = make_server(129)
     assert below_threshold.text_encoder_cpu_offload
+
+
+_HUB_REPO_ID = "MiniMaxAI/MiniMax-H3-Image"
+# The published transformer/: 12 shards listed by model.safetensors.index.json,
+# with no diffusion_pytorch_model.* file at all.
+_HUB_SHARDS = 12
+_HUB_PARAMS_PER_SHARD = 2_758_333_334
+
+
+@pytest.mark.parametrize(
+    "memory_gib,expected_mode",
+    [
+        # a 24 GB card cannot hold the 61.7 GiB DiT that component offload
+        # transfers in one piece
+        (24, "layerwise-offload"),
+        # 80 GB still holds the DiT whole, so the measured component-offload
+        # recipe stays as it is
+        (80, "component-offload"),
+        (140, "resident"),
+    ],
+)
+def test_auto_streams_a_dit_that_does_not_fit_the_card(
+    make_server, published_transformer_hub, memory_gib, expected_mode
+):
+    # a cold-cache serve of the published repo, so sizing goes through the Hub
+    args = make_server(memory_gib, model_path=_HUB_REPO_ID)
+    assert args.residency_mode("transformer") == expected_mode
+
+
+def _missing_on_the_hub(filename: str) -> RemoteEntryNotFoundError:
+    """The error huggingface_hub raises for a file the repo does not ship."""
+    return RemoteEntryNotFoundError(
+        f"404 for {filename}",
+        response=httpx.Response(
+            404, request=httpx.Request("GET", "https://huggingface.co/fake")
+        ),
+    )
+
+
+@pytest.fixture
+def published_transformer_hub(monkeypatch, tmp_path):
+    """Serve the published transformer/ layout from a cold cache."""
+    shard_names = {
+        f"model-{index:05d}-of-{_HUB_SHARDS:05d}.safetensors"
+        for index in range(1, _HUB_SHARDS + 1)
+    }
+    index_path = tmp_path / "model.safetensors.index.json"
+    index_path.write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    f"blocks.{index}.weight": name
+                    for index, name in enumerate(sorted(shard_names))
+                }
+            }
+        )
+    )
+
+    def download(*, repo_id, filename, revision=None, **_kwargs):
+        assert repo_id == _HUB_REPO_ID
+        if filename == "transformer/model.safetensors.index.json":
+            return str(index_path)
+        raise _missing_on_the_hub(filename)
+
+    def metadata(*, repo_id, filename, revision=None, **_kwargs):
+        assert repo_id == _HUB_REPO_ID
+        if filename.removeprefix("transformer/") not in shard_names:
+            raise _missing_on_the_hub(filename)
+        return SimpleNamespace(parameter_count={"BF16": _HUB_PARAMS_PER_SHARD})
+
+    def cold_cache(*, repo_id, **_kwargs):
+        assert repo_id == _HUB_REPO_ID
+        raise LocalEntryNotFoundError("no local snapshot")
+
+    monkeypatch.setattr(loader_utils, "hf_hub_download", download)
+    monkeypatch.setattr(loader_utils, "parse_safetensors_file_metadata", metadata)
+    monkeypatch.setattr(loader_utils, "snapshot_download", cold_cache)
+    return _HUB_SHARDS * _HUB_PARAMS_PER_SHARD
+
+
+def test_hub_sizing_reads_the_model_safetensors_index(published_transformer_hub):
+    """A cold cache sizes the DiT from model.safetensors.index.json, not None."""
+    count = dit_parameter_count(_HUB_REPO_ID, subfolder=None, revision=None)
+    assert count == published_transformer_hub
+    # the published 12 shards hold the ~33.1B DiT parameters
+    assert 33.0e9 < count < 33.2e9
 
 
 @pytest.mark.parametrize("num_gpus", [2, 4, 8])

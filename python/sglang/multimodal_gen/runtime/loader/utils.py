@@ -419,6 +419,10 @@ def checkpoint_bytes(model_path: str) -> int:
 
 _DIT_SUBFOLDER = "transformer"
 _DIT_SINGLE_FILE = "diffusion_pytorch_model.safetensors"
+# Diffusers exports a component either way: diffusion_pytorch_model.* from the
+# older script, model.* since 0.31 (MiniMax-H3-Image ships model.*).
+_HUB_DIT_INDEX_NAMES = (_DEFAULT_SAFETENSORS_INDEX, "model.safetensors.index.json")
+_HUB_DIT_SINGLE_FILES = (_DIT_SINGLE_FILE, "model.safetensors")
 _FLOAT_DTYPE_BYTES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2}
 _FLOAT_DTYPES = frozenset(_FLOAT_DTYPE_BYTES)
 # BatchNorm's int64 step counter (the FLUX.2 VAE has one) is not a weight;
@@ -452,23 +456,35 @@ def _local_dit_parameter_counts(folder: str) -> Counter[str] | None:
     return counts
 
 
+def _hub_dit_shard_names(repo_id: str, folder: str, revision: str | None) -> list[str]:
+    """Shard files of a Hub component, read from whichever shard index it has."""
+    for name in _HUB_DIT_INDEX_NAMES:
+        try:
+            index_path = hf_hub_download(
+                repo_id=repo_id, filename=f"{folder}/{name}", revision=revision
+            )
+        except RemoteEntryNotFoundError:
+            continue
+        return _index_shard_names(index_path)
+    return []
+
+
 def _hub_dit_parameter_counts(
     repo_id: str, folder: str, revision: str | None
 ) -> Counter[str]:
-    try:
-        index_path = hf_hub_download(
-            repo_id=repo_id,
-            filename=f"{folder}/{_DEFAULT_SAFETENSORS_INDEX}",
-            revision=revision,
-        )
-        shards = _index_shard_names(index_path)
-    except RemoteEntryNotFoundError:
-        shards = [_DIT_SINGLE_FILE]
-
     def shard_counts(shard: str) -> dict[str, int]:
         return parse_safetensors_file_metadata(
             repo_id=repo_id, filename=f"{folder}/{shard}", revision=revision
         ).parameter_count
+
+    shards = _hub_dit_shard_names(repo_id, folder, revision)
+    if not shards:
+        for single_file in _HUB_DIT_SINGLE_FILES:
+            try:
+                return Counter(shard_counts(single_file))
+            except RemoteEntryNotFoundError:
+                continue
+        return Counter()
 
     if len(shards) == 1:
         return Counter(shard_counts(shards[0]))

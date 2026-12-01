@@ -101,6 +101,9 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         # nothing for CFG parallelism, so with no other
         # parallel flag `--num-gpus N` runs Ulysses N over the packed sequence.
         return ModelDeploymentConfig(
+            # Component offload transfers the whole 61.7 GiB DiT at once, so a
+            # card that cannot hold it must stream it layer by layer.
+            dit_layerwise_offload_modes=("memory",),
             auto_auxiliary_layerwise_offload=False,
             # H200 keeps headroom even with AdaLN weights resident. GB10 uses
             # online AdaLN to fit native 4K in its shared pool; validation below
