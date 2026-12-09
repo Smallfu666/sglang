@@ -93,14 +93,12 @@ from sglang.srt.utils import (
     is_sail,
     round_up,
 )
-from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.custom_op import register_custom_op
 
 _is_hip = is_hip()
 _is_sail = is_sail()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
-_use_aiter = use_aiter()
 
 # Log the deferred-finalize config at most once per process (rank). Different MoE
 # layers can resolve to different quant methods, so print_info_once (keyed on the
@@ -817,14 +815,13 @@ class FusedMoE(torch.nn.Module):
         # Use narrow_padded_param_and_loaded_weight for:
         # 1. CPU (always)
         # 2. GPU with flashinfer_trtllm padding (intermediate_size padded to 128, or 64 for gated NVFP4)
-        # 3. GPU with Aiter padding
-        aiter_padded = (
-            _use_aiter
-            and hasattr(self, "w2_weight")
-            and getattr(self.w2_weight, "weight_padded", False)
+        # 3. GPU with a padded buffer, e.g. Aiter padding or the block-aligned
+        #    MXFP4 shard, which pads without SGLANG_USE_AITER
+        param_padded = hasattr(self, "w2_weight") and getattr(
+            self.w2_weight, "weight_padded", False
         )
 
-        return _is_cpu or self.use_flashinfer_trtllm_moe or aiter_padded
+        return _is_cpu or self.use_flashinfer_trtllm_moe or param_padded
 
     def _load_per_tensor_weight_scale(
         self,
