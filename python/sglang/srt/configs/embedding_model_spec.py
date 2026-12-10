@@ -238,6 +238,36 @@ def _embedding_nemotron3_spec() -> EmbeddingModelSpec:
     )
 
 
+def _modernbert_spec() -> EmbeddingModelSpec:
+    """ModernBERT windows inside its attention module.
+
+    The local layers run SDPA over the current extend batch and never read the
+    KV pool, so a cached prefix or a prefill chunk leaves them blind to the
+    tokens outside it. `safe_disable_kv_cache` stays off: the global layers do
+    read the pool. `auto_enable_embedding` stays off too, because ModelConfig
+    already serves this architecture as non-generative.
+    """
+    return EmbeddingModelSpec(
+        family="modernbert",
+        task=EmbeddingTask.EMBED,
+        execution=EmbeddingExecution.ENCODER_ONLY,
+        attention=AttentionPattern.BIDIRECTIONAL,
+        pooling=PoolingStrategy.MODEL_DEFINED,
+        normalize=True,
+        postprocessor="model_defined",
+        tokenizer_special_tokens="model_default",
+        supports_dimensions=False,
+        supports_token_embeddings=False,
+        supports_multimodal=False,
+        requires_embedding_flag=False,
+        auto_enable_embedding=False,
+        bidirectional_attention=True,
+        bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
+        safe_disable_radix_cache=True,
+        safe_disable_chunked_prefill=True,
+    )
+
+
 def _native_embedding_spec(
     family: str, execution: EmbeddingExecution, pooling: PoolingStrategy
 ) -> EmbeddingModelSpec:
@@ -377,6 +407,9 @@ def resolve_embedding_model_spec(
 
     if "EmbeddingNemotron3Model" in architecture_set:
         return _embedding_nemotron3_spec()
+
+    if architecture_set & {"ModernBertModel", "ModernBertForMaskedLM"}:
+        return _modernbert_spec()
 
     if architecture_set & _CLASSIFICATION_ARCHITECTURES:
         return _classification_spec(
