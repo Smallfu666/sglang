@@ -25,7 +25,7 @@ from transformers import ModernBertConfig
 
 from sglang.srt.layers.activation import get_act_fn
 from sglang.srt.layers.linear import (
-    ColumnParallelLinear,
+    MergedColumnParallelLinear,
     QKVParallelLinear,
     RowParallelLinear,
 )
@@ -139,17 +139,15 @@ class ModernBertSelfAttention(nn.Module):
                 "rope_theta", global_rope_theta
             )
 
-        if self.is_global_layer:
-            rope_theta = global_rope_theta
-            max_position_embeddings = config.max_position_embeddings
-        else:
-            rope_theta = local_rope_theta
-            max_position_embeddings = config.local_attention
+        # A local layer's window limits which keys a token attends to, not the
+        # angles it is rotated by: both layer kinds rotate the true token
+        # positions and only the theta differs, as in HF's per-layer-type rope.
+        rope_theta = global_rope_theta if self.is_global_layer else local_rope_theta
 
         self.rotary_emb = get_rope(
             head_size=self.head_dim,
             rotary_dim=self.head_dim,
-            max_position=max_position_embeddings,
+            max_position=config.max_position_embeddings,
             base=rope_theta,
             rope_scaling=None,
             is_neox_style=True,
@@ -258,8 +256,6 @@ class ModernBertSelfAttention(nn.Module):
 
         # Apply rotary embeddings
         positions = forward_batch.positions
-        max_pos = self.rotary_emb.max_position_embeddings - 1
-        positions = torch.clamp(positions, 0, max_pos)
         if q.dtype == torch.float32:
             # For float32, use forward_native to avoid precision loss
             q, k = self.rotary_emb.forward_native(positions, q, k)
@@ -286,9 +282,12 @@ class ModernBertMLP(nn.Module):
         super().__init__()
         self.intermediate_size = config.intermediate_size
         self.hidden_size = config.hidden_size
-        self.gate_up_proj = ColumnParallelLinear(
+        # The checkpoint's Wi is [input; gate], so the two halves must be
+        # sharded as separate outputs: a single ColumnParallelLinear shard of
+        # the concatenated rows would give each rank one half, not both.
+        self.gate_up_proj = MergedColumnParallelLinear(
             input_size=config.hidden_size,
-            output_size=config.intermediate_size * 2,
+            output_sizes=[config.intermediate_size, config.intermediate_size],
             bias=config.mlp_bias,
             quant_config=quant_config,
             prefix=add_prefix("gate_up_proj", prefix),
