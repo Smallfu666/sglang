@@ -160,35 +160,103 @@ def _apply_gemma4_attention_overrides(config):
         config.eoa_token_id = config.eoa_token_index
 
 
-def _modernbert_layer_types(num_hidden_layers: int, override_args: dict) -> list[str]:
-    """`layer_types` rebuilt from an explicit legacy `global_attn_every_n_layers`.
-
-    transformers derives the list from the scalar only while it builds the
-    config, so a setattr afterwards would leave it stale and the model reads only
-    the list. The scalar alone decided every layer before that: layer 0 and every
-    period-th after it are global, 0 or less meant no local layers, and the
-    override wins over a checkpoint's own list, as the scalar did. A whole number
-    spelled as a float is that integer; naming both keys, or a period that is not
-    a whole number, is refused rather than left without effect.
-    """
-    if "layer_types" in override_args:
-        raise ValueError(
-            "--json-model-override-args sets both 'layer_types' and the legacy "
-            "'global_attn_every_n_layers' for ModernBERT, and one of them would "
-            "have no effect: pass only 'layer_types'."
-        )
-    period = override_args["global_attn_every_n_layers"]
-    if isinstance(period, float) and period.is_integer():
-        period = int(period)
-    if isinstance(period, bool) or not isinstance(period, int):
-        raise ValueError(
-            "ModernBERT's 'global_attn_every_n_layers' must be a whole number, "
-            f"got {override_args['global_attn_every_n_layers']!r}: pass an int, "
-            "or name 'layer_types' instead."
-        )
-    return [
+def _modernbert_kind(period: int, index: int) -> str:
+    """The kind main gave layer `index`; 0 or less means every layer is global."""
+    return (
         "full_attention" if period <= 0 or index % period == 0 else "sliding_attention"
-        for index in range(num_hidden_layers)
+    )
+
+
+def _modernbert_period(value, *, source: str) -> int:
+    """The whole-number period `value` states, as main's modulo read it.
+
+    A whole number spelled as a float is that integer; a bool, a string or a
+    fraction cannot describe a period.
+    """
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            "ModernBERT's 'global_attn_every_n_layers' "
+            f"{source} must be a whole number, got {value!r}: pass a whole "
+            "number, or name 'layer_types' instead."
+        )
+    return value
+
+
+def _modernbert_explicit_layer_types(value, *, num_hidden_layers: int) -> list[str]:
+    """The explicit `layer_types` override, once it can name every layer.
+
+    A JSON value that is not a list, or a list shorter than the model's layer
+    count, cannot name each layer's kind, so it is refused here instead of
+    failing as a subscript while the model is built. A longer list is kept: only
+    its first `num_hidden_layers` entries are read.
+    """
+    if not isinstance(value, list):
+        raise ValueError(
+            "ModernBERT's 'layer_types' must be a list of layer kinds, got "
+            f"{type(value).__name__}: pass one kind per layer."
+        )
+    if len(value) < num_hidden_layers:
+        raise ValueError(
+            f"ModernBERT's 'layer_types' has {len(value)} entries but "
+            f"'num_hidden_layers' is {num_hidden_layers}: pass one kind per layer."
+        )
+    return list(value)
+
+
+def _modernbert_layer_types(config, override_args: dict) -> list[str]:
+    """`layer_types` for a ModernBERT config that carries an explicit override.
+
+    transformers derives the list from `global_attn_every_n_layers` only while it
+    builds the config, so an override applied afterwards would leave it stale and
+    the model reads only the list. An explicit period therefore rebuilds the list
+    over the resulting layer count and over the checkpoint's own list, because
+    the scalar alone decided every layer before that. An explicit list is kept
+    once it names every layer. A `num_hidden_layers` override alone keeps the
+    checkpoint's kinds and extends them with its own period, since the prefix may
+    be a schedule no period describes; a missing period there is refused rather
+    than guessed as all-global.
+    """
+    num_hidden_layers = config.num_hidden_layers
+    if isinstance(num_hidden_layers, bool) or not isinstance(num_hidden_layers, int):
+        raise ValueError(
+            "ModernBERT's 'num_hidden_layers' must be a whole number, got "
+            f"{num_hidden_layers!r}."
+        )
+    if "global_attn_every_n_layers" in override_args:
+        if "layer_types" in override_args:
+            raise ValueError(
+                "ModernBERT's 'layer_types' and the legacy "
+                "'global_attn_every_n_layers' are both set, and one of them would "
+                "have no effect: pass only 'layer_types'."
+            )
+        period = _modernbert_period(
+            override_args["global_attn_every_n_layers"],
+            source="in the override",
+        )
+        return [_modernbert_kind(period, index) for index in range(num_hidden_layers)]
+    if "layer_types" in override_args:
+        return _modernbert_explicit_layer_types(
+            override_args["layer_types"], num_hidden_layers=num_hidden_layers
+        )
+    layer_types = list(config.layer_types)
+    if len(layer_types) >= num_hidden_layers:
+        return layer_types
+    # transformers 5 writes no scalar into a new config, so it can be absent.
+    period = getattr(config, "global_attn_every_n_layers", None)
+    if period is None:
+        raise ValueError(
+            f"ModernBERT's 'num_hidden_layers' is {num_hidden_layers} but the "
+            f"config's 'layer_types' has {len(layer_types)} entries and no "
+            "'global_attn_every_n_layers' to extend it: pass a full "
+            "'layer_types' list, or the legacy period, in "
+            "--json-model-override-args."
+        )
+    period = _modernbert_period(period, source="in config.json")
+    return layer_types + [
+        _modernbert_kind(period, index)
+        for index in range(len(layer_types), num_hidden_layers)
     ]
 
 
@@ -511,6 +579,11 @@ def get_config(
         # config, so '{"text_config": {...}}' on a VLM would replace the whole
         # sub-config with a dict and break attribute access downstream.
         for key, value in model_override_args.items():
+            # A ModernBERT `layer_types` is applied below: the config's strict
+            # field type raises a bare TypeError for a non-list before the key can
+            # be named, and its length is checked against the resolved layer count.
+            if key == "layer_types" and isinstance(config, ModernBertConfig):
+                continue
             current = getattr(config, key, None)
             if isinstance(value, dict) and isinstance(current, PretrainedConfig):
                 current.update(value)
@@ -524,15 +597,17 @@ def get_config(
                 setattr(config, key, {**current, **value})
             else:
                 setattr(config, key, value)
-        # After the loop, so a `num_hidden_layers` override in the same dict has
-        # already sized the list.
-        if isinstance(config, ModernBertConfig) and (
-            "global_attn_every_n_layers" in model_override_args
-        ):
-            config.layer_types = _modernbert_layer_types(
-                num_hidden_layers=config.num_hidden_layers,
-                override_args=model_override_args,
+        # The loop above applied `num_hidden_layers`; the list is built for that
+        # count.
+        if isinstance(config, ModernBertConfig) and any(
+            key in model_override_args
+            for key in (
+                "num_hidden_layers",
+                "layer_types",
+                "global_attn_every_n_layers",
             )
+        ):
+            config.layer_types = _modernbert_layer_types(config, model_override_args)
 
     if is_gguf and not gguf_has_sidecar_config:
         if config.model_type not in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES:

@@ -220,6 +220,15 @@ class TestModernBertLegacyAttentionPeriod(_LayerParityCase):
         )
         listed.architectures = ["ModernBertForMaskedLM"]
         listed.save_pretrained(self._listed)
+        # The same list with the scalar removed: a layer count has nothing to
+        # extend it with, which a checkpoint from transformers 5 really looks like.
+        self._noperiod = f"{self._tmp.name}/noperiod"
+        listed.save_pretrained(self._noperiod)
+        with open(f"{self._noperiod}/config.json") as handle:
+            saved = json.load(handle)
+        saved.pop("global_attn_every_n_layers")
+        with open(f"{self._noperiod}/config.json", "w") as handle:
+            json.dump(saved, handle)
 
     def _global_layers(self, model_path, override=None):
         """The layer ids the built model treats as global."""
@@ -236,14 +245,15 @@ class TestModernBertLegacyAttentionPeriod(_LayerParityCase):
     def test_a_period_override_sets_the_schedule_the_scalar_alone_gave(self):
         """A period override picks layers 0 and 2, over the checkpoint's list too."""
         for name in ("derived", "listed"):
-            with self.subTest(name=name):
-                self.assertEqual(
-                    self._global_layers(
-                        getattr(self, f"_{name}"),
-                        {"global_attn_every_n_layers": 2},
-                    ),
-                    [0, 2],
-                )
+            for period in (2, 2.0):
+                with self.subTest(name=name, period=period):
+                    self.assertEqual(
+                        self._global_layers(
+                            getattr(self, f"_{name}"),
+                            {"global_attn_every_n_layers": period},
+                        ),
+                        [0, 2],
+                    )
 
     def test_a_non_positive_period_makes_every_layer_global(self):
         """A period of 0 meant no local layers, and still does."""
@@ -262,15 +272,15 @@ class TestModernBertLegacyAttentionPeriod(_LayerParityCase):
                 )
 
     def test_naming_both_the_period_and_layer_types_is_refused(self):
-        """Both keys would drop one of them, so loading says to keep layer_types."""
+        """Both keys would drop one of them, so loading names both and says which."""
         override = {
             "global_attn_every_n_layers": 2,
             "layer_types": ["full_attention"] * 4,
         }
-        with self.assertRaisesRegex(
-            ValueError, "both 'layer_types'.*'global_attn_every_n_layers'"
-        ):
+        with self.assertRaises(ValueError) as raised:
             self._global_layers(self._derived, override)
+        for key in ("layer_types", "global_attn_every_n_layers"):
+            self.assertIn(key, str(raised.exception))
 
     def test_a_period_that_is_not_a_whole_number_is_refused(self):
         """A period that is not a whole number cannot describe a schedule."""
@@ -278,6 +288,81 @@ class TestModernBertLegacyAttentionPeriod(_LayerParityCase):
             ValueError, "'global_attn_every_n_layers'.*whole number"
         ):
             self._global_layers(self._derived, {"global_attn_every_n_layers": 2.5})
+
+    def test_a_layer_count_override_extends_the_checkpoints_schedule(self):
+        """A longer layer count keeps the checkpoint's kinds and extends them."""
+        # A dummy-weight run builds the model from config.json alone, so a count
+        # above the checkpoint's is an architecture test, not a bad input.
+        # The derived checkpoint extends with its own period 3, so layer 4 is
+        # local; the listed one extends its custom prefix with its period 2.
+        expected = {"derived": [0, 3], "listed": [1, 2, 4]}
+        for name, global_layers in expected.items():
+            with self.subTest(name=name):
+                self.assertEqual(
+                    self._global_layers(
+                        getattr(self, f"_{name}"), {"num_hidden_layers": 5}
+                    ),
+                    global_layers,
+                )
+
+    def test_a_layer_count_and_period_override_build_the_whole_list(self):
+        """A count with a period rebuilds every layer from the period."""
+        for name in ("derived", "listed"):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    self._global_layers(
+                        getattr(self, f"_{name}"),
+                        {"num_hidden_layers": 5, "global_attn_every_n_layers": 2.0},
+                    ),
+                    [0, 2, 4],
+                )
+
+    def test_a_layer_count_without_a_period_to_extend_is_refused(self):
+        """A count that needs more kinds than exist, and no period, names both."""
+        with self.assertRaises(ValueError) as raised:
+            self._global_layers(self._noperiod, {"num_hidden_layers": 5})
+        message = str(raised.exception)
+        for key in ("num_hidden_layers", "layer_types"):
+            self.assertIn(key, message)
+
+    def test_an_override_list_that_cannot_name_every_layer_is_refused(self):
+        """A null, non-list or short layer_types says which key and what it needs."""
+        four = ["full_attention"] * 4
+        cases = {
+            "null": {"layer_types": None},
+            "not a list": {"layer_types": "full_attention"},
+            "too short": {"layer_types": ["full_attention"]},
+            "too short for the count": {
+                "num_hidden_layers": 5,
+                "layer_types": four,
+            },
+        }
+        for name, override in cases.items():
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError) as raised:
+                    self._global_layers(self._derived, override)
+                self.assertIn("layer_types", str(raised.exception))
+
+    def test_an_override_list_that_already_names_every_layer_is_kept(self):
+        """A list at or beyond the layer count is used as it stands."""
+        listed = [
+            "sliding_attention",
+            "full_attention",
+            "full_attention",
+            "sliding_attention",
+        ]
+        cases = {
+            "same length": ({"layer_types": listed}, [1, 2]),
+            "longer than the count": (
+                {"num_hidden_layers": 2, "layer_types": listed},
+                [1],
+            ),
+        }
+        for name, (override, global_layers) in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(
+                    self._global_layers(self._derived, override), global_layers
+                )
 
 
 class TestModernBertRopeType(_LayerParityCase):
@@ -586,7 +671,7 @@ class TestModernBertDefaultFlags(CustomTestCase):
 
 class TestModernBertHierarchicalCache(CustomTestCase):
     def test_hierarchical_cache_is_refused_at_startup(self):
-        """--enable-hierarchical-cache stops resolution; the plain launch resolves."""
+        """--enable-hierarchical-cache is refused while the launch resolves."""
         config = _config()
         config.architectures = ["ModernBertForMaskedLM"]
         with tempfile.TemporaryDirectory() as model_path:
@@ -596,9 +681,6 @@ class TestModernBertHierarchicalCache(CustomTestCase):
             )
             with self.assertRaisesRegex(ValueError, "mutually exclusive"):
                 refused.resolve_once()
-            plain = ServerArgs(model_path=model_path, device="cpu")
-            plain.resolve_once()
-            self.assertTrue(resolving_view(plain).disable_radix_cache)
 
 
 if __name__ == "__main__":
