@@ -194,6 +194,92 @@ class TestModernBertLayerTypes(_LayerParityCase):
                 )
 
 
+class TestModernBertLegacyAttentionPeriod(_LayerParityCase):
+    """An explicit legacy attention period still decides the layer kinds."""
+
+    def setUp(self):
+        super().setUp()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        # Period 3 derives [full, sliding, sliding, full], and a checkpoint saved
+        # by transformers 5 carries that list next to the scalar.
+        self._derived = f"{self._tmp.name}/derived"
+        derived = _config(num_hidden_layers=4, global_attn_every_n_layers=3)
+        derived.architectures = ["ModernBertForMaskedLM"]
+        derived.save_pretrained(self._derived)
+        # A checkpoint whose own list disagrees with the scalar it also carries.
+        self._listed = f"{self._tmp.name}/listed"
+        listed = _config(
+            num_hidden_layers=4,
+            layer_types=[
+                "sliding_attention",
+                "full_attention",
+                "full_attention",
+                "sliding_attention",
+            ],
+        )
+        listed.architectures = ["ModernBertForMaskedLM"]
+        listed.save_pretrained(self._listed)
+
+    def _global_layers(self, model_path, override=None):
+        """The layer ids the built model treats as global."""
+        kwargs = {}
+        if override is not None:
+            kwargs["model_override_args"] = json.dumps(override)
+        model = ModernBertModel(ModelConfig(model_path, **kwargs).hf_config)
+        return [
+            layer_id
+            for layer_id, layer in enumerate(model.encoder.layers)
+            if layer.attention.is_global_layer
+        ]
+
+    def test_a_period_override_sets_the_schedule_the_scalar_alone_gave(self):
+        """A period override picks layers 0 and 2, over the checkpoint's list too."""
+        for name in ("derived", "listed"):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    self._global_layers(
+                        getattr(self, f"_{name}"),
+                        {"global_attn_every_n_layers": 2},
+                    ),
+                    [0, 2],
+                )
+
+    def test_a_non_positive_period_makes_every_layer_global(self):
+        """A period of 0 meant no local layers, and still does."""
+        self.assertEqual(
+            self._global_layers(self._derived, {"global_attn_every_n_layers": 0}),
+            [0, 1, 2, 3],
+        )
+
+    def test_a_checkpoint_carrying_a_legacy_period_keeps_its_schedule(self):
+        """A legacy period in config.json alone changes nothing and raises nothing."""
+        expected = {"derived": [0, 3], "listed": [1, 2]}
+        for name, global_layers in expected.items():
+            with self.subTest(name=name):
+                self.assertEqual(
+                    self._global_layers(getattr(self, f"_{name}")), global_layers
+                )
+
+    def test_naming_both_the_period_and_layer_types_is_refused(self):
+        """Both keys would drop one of them, so loading says to keep layer_types."""
+        override = {
+            "global_attn_every_n_layers": 2,
+            "layer_types": ["full_attention"] * 4,
+        }
+        with self.assertRaisesRegex(
+            ValueError, "both 'layer_types'.*'global_attn_every_n_layers'"
+        ):
+            self._global_layers(self._derived, override)
+
+    def test_a_period_that_is_not_a_whole_number_is_refused(self):
+        """A period that is not a whole number cannot describe a schedule."""
+        with self.assertRaisesRegex(
+            ValueError, "'global_attn_every_n_layers'.*whole number"
+        ):
+            self._global_layers(self._derived, {"global_attn_every_n_layers": 2.5})
+
+
 class TestModernBertRopeType(_LayerParityCase):
     def test_unsupported_rope_type_is_refused(self):
         """A scaled rope_type raises a ValueError that names the kind and the type."""

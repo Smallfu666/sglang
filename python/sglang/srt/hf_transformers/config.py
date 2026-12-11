@@ -17,7 +17,7 @@ import copy
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
-from transformers import PretrainedConfig, Qwen3Config
+from transformers import ModernBertConfig, PretrainedConfig, Qwen3Config
 from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
 
 from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
@@ -158,6 +158,38 @@ def _apply_gemma4_attention_overrides(config):
     # but the multimodal processor expects `eoa_token_id`.
     if not hasattr(config, "eoa_token_id") and hasattr(config, "eoa_token_index"):
         config.eoa_token_id = config.eoa_token_index
+
+
+def _modernbert_layer_types(num_hidden_layers: int, override_args: dict) -> list[str]:
+    """`layer_types` rebuilt from an explicit legacy `global_attn_every_n_layers`.
+
+    transformers derives the list from the scalar only while it builds the
+    config, so a setattr afterwards would leave it stale and the model reads only
+    the list. The scalar alone decided every layer before that: layer 0 and every
+    period-th after it are global, 0 or less meant no local layers, and the
+    override wins over a checkpoint's own list, as the scalar did. A whole number
+    spelled as a float is that integer; naming both keys, or a period that is not
+    a whole number, is refused rather than left without effect.
+    """
+    if "layer_types" in override_args:
+        raise ValueError(
+            "--json-model-override-args sets both 'layer_types' and the legacy "
+            "'global_attn_every_n_layers' for ModernBERT, and one of them would "
+            "have no effect: pass only 'layer_types'."
+        )
+    period = override_args["global_attn_every_n_layers"]
+    if isinstance(period, float) and period.is_integer():
+        period = int(period)
+    if isinstance(period, bool) or not isinstance(period, int):
+        raise ValueError(
+            "ModernBERT's 'global_attn_every_n_layers' must be a whole number, "
+            f"got {override_args['global_attn_every_n_layers']!r}: pass an int, "
+            "or name 'layer_types' instead."
+        )
+    return [
+        "full_attention" if period <= 0 or index % period == 0 else "sliding_attention"
+        for index in range(num_hidden_layers)
+    ]
 
 
 _LONGCAT_ARCHS = {
@@ -492,6 +524,15 @@ def get_config(
                 setattr(config, key, {**current, **value})
             else:
                 setattr(config, key, value)
+        # After the loop, so a `num_hidden_layers` override in the same dict has
+        # already sized the list.
+        if isinstance(config, ModernBertConfig) and (
+            "global_attn_every_n_layers" in model_override_args
+        ):
+            config.layer_types = _modernbert_layer_types(
+                num_hidden_layers=config.num_hidden_layers,
+                override_args=model_override_args,
+            )
 
     if is_gguf and not gguf_has_sidecar_config:
         if config.model_type not in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES:
