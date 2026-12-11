@@ -1,23 +1,5 @@
-"""ModernBERT: default-flag boot, local-layer RoPE, and the gated MLP's sharding.
-
-RoPE: a local layer attends inside its sliding window but is rotated by the
-same position ids as a global layer, with the local theta — HF transformers
-derives cos/sin from ``position_ids`` and the layer's ``rope_theta``, with no
-bound. SGLang instead sized a local layer's RoPE table to ``local_attention``
-and clamped every position into it, so from token ``local_attention`` on the
-whole layer was rotated at one angle and its output was wrong for any prompt
-longer than the window.
-
-Gated MLP: the checkpoint's Wi is ``[input; gate]`` along its output rows. At
-tp > 1 each rank must keep a shard of *both* halves, because the forward splits
-the local output with ``chunk(2)``.
-
-Boot: the model windows inside the attention module and gives every
-RadixAttention the full KV pool, so a hybrid-SWA split read from ``layer_types``
-(the transformers 5 config carries one) put its local layers in a pool they
-never write and ``check_layer_types_hybrid_swa_split`` refused to start the
-server with the default flags.
-"""
+"""ModernBERT layers against transformers, the gated MLP's shards, and the KV pool
+and cache settings that the default flags resolve to."""
 
 import tempfile
 import unittest
@@ -25,7 +7,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
-from transformers.masking_utils import create_bidirectional_sliding_window_mask
+import torch.nn.functional as F
+from transformers.masking_utils import (
+    create_bidirectional_mask,
+    create_bidirectional_sliding_window_mask,
+)
 from transformers.models.modernbert.configuration_modernbert import ModernBertConfig
 from transformers.models.modernbert.modeling_modernbert import (
     ModernBertEncoderLayer as HFModernBertEncoderLayer,
@@ -39,6 +25,11 @@ from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import base as rope_base
 from sglang.srt.layers.rotary_embedding import factory as rope_factory
+from sglang.srt.model_executor.forward_context import (
+    ForwardContext,
+    forward_context,
+)
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner_components.layer_setup import (
     check_layer_types_hybrid_swa_split,
 )
@@ -48,7 +39,7 @@ from sglang.srt.models.modernbert import (
     ModernBertModel,
 )
 from sglang.srt.runtime_context import get_memory, reset_context
-from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.parallel_groups import parallel_scope, publish
 from sglang.test.test_utils import CustomTestCase
@@ -108,74 +99,115 @@ def _use_native_rope(test_case):
         test_case.addCleanup(patcher.stop)
 
 
-class TestModernBertLocalLayerRope(CustomTestCase):
+def _bidirectional_attention(q, k, v, layer, forward_batch, save_kv_cache):
+    heads = (layer.tp_q_head_num, layer.head_dim)
+    q, k, v = (x.reshape(1, -1, *heads).transpose(1, 2) for x in (q, k, v))
+    output = F.scaled_dot_product_attention(q, k, v, scale=layer.scaling)
+    return output.transpose(1, 2).reshape(-1, heads[0] * heads[1])
+
+
+class _LayerParityCase(CustomTestCase):
     def setUp(self):
         _publish(tp_size=1)
         self.addCleanup(reset_context)
         _use_native_rope(self)
         torch.manual_seed(0)
-        self.config = _config()
-        self.hf_layer = HFModernBertEncoderLayer(
-            self.config, layer_idx=LOCAL_LAYER
-        ).eval()
-        self.sgl_layer = ModernBertEncoderLayer(
-            self.config, layer_id=LOCAL_LAYER
-        ).eval()
-        self._load_weights()
 
-    def _load_weights(self):
-        params = dict(self.sgl_layer.named_parameters())
-        with torch.no_grad():
-            for hf_name, sgl_name in WEIGHTS.items():
-                source = self.hf_layer.get_parameter(hf_name)
-                self.assertEqual(params[sgl_name].shape, source.shape, sgl_name)
-                params[sgl_name].copy_(source)
+    def _assert_layer_matches_hf(self, config, layer_id, num_tokens):
+        layer_type = config.layer_types[layer_id]
+        hf_layer = HFModernBertEncoderLayer(config, layer_idx=layer_id).eval()
+        sgl_layer = ModernBertEncoderLayer(config, layer_id=layer_id).eval()
+        params = dict(sgl_layer.named_parameters())
         # Every SGLang parameter must be covered, so a renamed or added
         # parameter cannot silently keep its random init.
-        self.assertEqual(set(params), set(WEIGHTS.values()))
+        sources = {WEIGHTS[name]: p for name, p in hf_layer.named_parameters()}
+        self.assertEqual(set(params), set(sources))
 
-    def _hf_layer_output(self, hidden_states):
-        position_ids = torch.arange(hidden_states.shape[1]).unsqueeze(0)
-        position_embeddings = ModernBertRotaryEmbedding(self.config)(
-            hidden_states, position_ids, "sliding_attention"
+        hidden_states = torch.randn(1, num_tokens, config.hidden_size)
+        positions = torch.arange(num_tokens)
+        mask_kwargs = dict(
+            config=config, inputs_embeds=hidden_states, attention_mask=None
         )
-        attention_mask = create_bidirectional_sliding_window_mask(
-            config=self.config, inputs_embeds=hidden_states, attention_mask=None
-        )
-        return self.hf_layer(
-            hidden_states,
-            attention_mask=attention_mask,
-            position_embeddings=position_embeddings,
-        )
-
-    def _sgl_layer_output(self, hidden_states):
-        forward_batch = SimpleNamespace(
-            positions=torch.arange(hidden_states.shape[0]),
-            extend_seq_lens_cpu=[hidden_states.shape[0]],
-        )
-        return self.sgl_layer(hidden_states, forward_batch)
-
-    def test_matches_hf_past_the_window(self):
-        torch.manual_seed(1)
-        hidden_size = self.config.hidden_size
+        attention_mask = {
+            "full_attention": create_bidirectional_mask,
+            "sliding_attention": create_bidirectional_sliding_window_mask,
+        }[layer_type](**mask_kwargs)
         with torch.no_grad():
-            # Inside the table bound both sides already agree: the clamp was a
-            # no-op there, which is why a short-prompt test cannot see the bug.
-            short = torch.randn(1, self.config.local_attention, hidden_size)
-            torch.testing.assert_close(
-                self._sgl_layer_output(short[0]),
-                self._hf_layer_output(short)[0],
-                atol=1e-3,
-                rtol=1e-4,
+            for name, source in sources.items():
+                self.assertEqual(params[name].shape, source.shape, name)
+                params[name].copy_(source)
+            expected = hf_layer(
+                hidden_states,
+                attention_mask=attention_mask,
+                position_embeddings=ModernBertRotaryEmbedding(config)(
+                    hidden_states, positions[None], layer_type
+                ),
             )
+            # A full layer goes through the attention backend, whose kernels
+            # need a GPU; a sliding layer runs its own SDPA.
+            backend = SimpleNamespace(forward=_bidirectional_attention)
+            with forward_context(ForwardContext(attn_backend=backend)):
+                actual = sgl_layer(
+                    hidden_states[0],
+                    SimpleNamespace(
+                        positions=positions,
+                        extend_seq_lens_cpu=[num_tokens],
+                        forward_mode=ForwardMode.EXTEND,
+                        global_num_token_non_padded_cpu=num_tokens,
+                    ),
+                )
+        torch.testing.assert_close(actual, expected[0], atol=1e-3, rtol=1e-4)
 
-            long = torch.randn(1, 3 * self.config.local_attention, hidden_size)
-            torch.testing.assert_close(
-                self._sgl_layer_output(long[0]),
-                self._hf_layer_output(long)[0],
-                atol=1e-3,
-                rtol=1e-4,
-            )
+
+class TestModernBertLocalLayerRope(_LayerParityCase):
+    def test_matches_hf_past_the_window(self):
+        config = _config()
+        # Clamping positions to the window is harmless up to its size, so only
+        # the longer input can expose it.
+        for num_tokens in (config.local_attention, 3 * config.local_attention):
+            with self.subTest(num_tokens=num_tokens):
+                self._assert_layer_matches_hf(config, LOCAL_LAYER, num_tokens)
+
+
+class TestModernBertLayerTypes(_LayerParityCase):
+    def test_each_layer_follows_layer_types(self):
+        # No period describes this list, and transformers 5 writes new configs
+        # without global_attn_every_n_layers.
+        config = _config(
+            num_hidden_layers=4,
+            layer_types=[
+                "sliding_attention",
+                "full_attention",
+                "full_attention",
+                "sliding_attention",
+            ],
+        )
+        del config.global_attn_every_n_layers
+        for layer_id, layer_type in enumerate(config.layer_types):
+            with self.subTest(layer_id=layer_id, layer_type=layer_type):
+                self._assert_layer_matches_hf(
+                    config, layer_id, 3 * config.local_attention
+                )
+
+
+class TestModernBertRopeType(_LayerParityCase):
+    def test_unsupported_rope_type_is_refused(self):
+        yarn = dict(
+            rope_type="yarn",
+            factor=4.0,
+            original_max_position_embeddings=16,
+            rope_theta=10000.0,
+        )
+        default = dict(rope_type="default", rope_theta=10000.0)
+        for layer_type in ("full_attention", "sliding_attention"):
+            rope_parameters = {
+                "full_attention": default,
+                "sliding_attention": default,
+                layer_type: yarn,
+            }
+            with self.subTest(layer_type=layer_type):
+                with self.assertRaisesRegex(ValueError, f"{layer_type}.*'yarn'"):
+                    ModernBertModel(_config(rope_parameters=rope_parameters))
 
 
 class TestModernBertGatedMlpShard(CustomTestCase):
@@ -216,7 +248,7 @@ class TestModernBertGatedMlpShard(CustomTestCase):
             torch.testing.assert_close(gate_half, self.weight[intermediate:][rows])
 
 
-class TestModernBertBootsWithDefaultFlags(CustomTestCase):
+class TestModernBertDefaultFlags(CustomTestCase):
     def setUp(self):
         _publish(tp_size=1)
         self.addCleanup(reset_context)
@@ -233,9 +265,8 @@ class TestModernBertBootsWithDefaultFlags(CustomTestCase):
             server_args.resolve_once()
             model_config = ModelConfig.from_server_args(server_args)
             model = ModernBertModel(model_config.hf_config)
-            # What model_runner._prepare_loaded_model runs before serving: the
-            # transformers 5 config mixes full and sliding layers, so this
-            # refuses to boot unless the model declares the one pool it uses.
+            # The guard model_runner._prepare_loaded_model runs. It only applies
+            # while the config still asks for two KV pools.
             if model_config.is_layer_types_hybrid_swa:
                 check_layer_types_hybrid_swa_split(
                     model=model, model_config=model_config
@@ -259,7 +290,7 @@ class TestModernBertBootsWithDefaultFlags(CustomTestCase):
             self.assertEqual(resolved.chunked_prefill_size, -1)
             # What the pool builder reads: a cache that holds nothing, so a
             # repeat request cannot hit a prefix (the pool itself needs a GPU).
-            set_global_server_args_for_scheduler(server_args)
+            publish(server_args, role="scheduler")
             self.assertTrue(get_memory().disable_radix_cache)
 
 

@@ -87,15 +87,9 @@ class ModernBertSelfAttention(nn.Module):
             )
 
         self.layer_id = layer_id
-        global_attn_every_n_layers = getattr(config, "global_attn_every_n_layers", 0)
-        self.global_attn_interval = max(
-            global_attn_every_n_layers,
-            1,
-        )
+        layer_type = config.layer_types[layer_id]
+        self.is_global_layer = layer_type == "full_attention"
         self.local_attention = getattr(config, "local_attention", -1)
-        self.is_global_layer = (
-            global_attn_every_n_layers <= 0 or layer_id % self.global_attn_interval == 0
-        )
 
         tp_world_size = get_parallel().tp_size
         self.total_num_heads = config.num_attention_heads
@@ -125,30 +119,21 @@ class ModernBertSelfAttention(nn.Module):
             prefix=add_prefix("out_proj", prefix),
         )
 
-        rope_parameters = getattr(config, "rope_parameters", {}) or {}
-        full_rope_parameters = rope_parameters.get("full_attention", {}) or {}
-        sliding_rope_parameters = rope_parameters.get("sliding_attention", {}) or {}
-        global_rope_theta = getattr(config, "global_rope_theta", None)
-        if global_rope_theta is None:
-            global_rope_theta = full_rope_parameters.get(
-                "rope_theta", getattr(config, "rope_theta", 10000.0)
-            )
-        local_rope_theta = getattr(config, "local_rope_theta", None)
-        if local_rope_theta is None:
-            local_rope_theta = sliding_rope_parameters.get(
-                "rope_theta", global_rope_theta
-            )
-
         # A local layer's window limits which keys a token attends to, not the
         # angles it is rotated by: both layer kinds rotate the true token
         # positions and only the theta differs, as in HF's per-layer-type rope.
-        rope_theta = global_rope_theta if self.is_global_layer else local_rope_theta
+        rope_parameters = config.rope_parameters[layer_type]
+        if rope_parameters["rope_type"] != "default":
+            raise ValueError(
+                f"ModernBERT {layer_type} layers do not support "
+                f"rope_type={rope_parameters['rope_type']!r}, only 'default'."
+            )
 
         self.rotary_emb = get_rope(
             head_size=self.head_dim,
             rotary_dim=self.head_dim,
             max_position=config.max_position_embeddings,
-            base=rope_theta,
+            base=rope_parameters["rope_theta"],
             rope_scaling=None,
             is_neox_style=True,
             dtype=torch.float16,
