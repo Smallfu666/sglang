@@ -23,6 +23,7 @@ from torch import nn
 from torch.nn import functional as F
 from transformers import ModernBertConfig
 
+from sglang.srt.hf_transformers.common import get_context_length
 from sglang.srt.layers.activation import get_act_fn
 from sglang.srt.layers.linear import (
     MergedColumnParallelLinear,
@@ -122,18 +123,47 @@ class ModernBertSelfAttention(nn.Module):
         # A local layer's window limits which keys a token attends to, not the
         # angles it is rotated by: both layer kinds rotate the true token
         # positions and only the theta differs, as in HF's per-layer-type rope.
-        rope_parameters = config.rope_parameters[layer_type]
-        if rope_parameters["rope_type"] != "default":
+        # --json-model-override-args replaces a kind's whole dict, so a partial
+        # override can leave out rope_type or rope_theta. The scalar keys take
+        # precedence.
+        rope_parameters = (config.rope_parameters or {}).get(layer_type) or {}
+        rope_types = {
+            value
+            for value in (rope_parameters.get("rope_type"), rope_parameters.get("type"))
+            if value is not None
+        }
+        if not rope_types:
+            raise ValueError(
+                f"ModernBERT {layer_type} layers have no rope_type: add "
+                f'"rope_type": "default" to rope_parameters[{layer_type!r}] '
+                "(or the type the checkpoint really uses)."
+            )
+        unsupported = sorted(rope_types - {"default"})
+        if unsupported:
             raise ValueError(
                 f"ModernBERT {layer_type} layers do not support "
-                f"rope_type={rope_parameters['rope_type']!r}, only 'default'."
+                f"rope_type={unsupported[0]!r}, only 'default'."
+            )
+        scalar_theta = getattr(
+            config,
+            "global_rope_theta" if self.is_global_layer else "local_rope_theta",
+            None,
+        )
+        rope_theta = rope_parameters.get("rope_theta")
+        if scalar_theta is not None:
+            rope_theta = scalar_theta
+        if rope_theta is None:
+            raise ValueError(
+                f"ModernBERT {layer_type} layers have no rope_theta: set "
+                f"rope_parameters['{layer_type}']['rope_theta']."
             )
 
         self.rotary_emb = get_rope(
             head_size=self.head_dim,
             rotary_dim=self.head_dim,
-            max_position=config.max_position_embeddings,
-            base=rope_parameters["rope_theta"],
+            max_position=getattr(config, "context_len", None)
+            or get_context_length(config),
+            base=rope_theta,
             rope_scaling=None,
             is_neox_style=True,
             dtype=torch.float16,

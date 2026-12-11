@@ -1,6 +1,7 @@
 """ModernBERT layers against transformers, the gated MLP's shards, and the KV pool
 and cache settings that the default flags resolve to."""
 
+import json
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -22,6 +23,7 @@ from transformers.models.modernbert.modeling_modernbert import (
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.environ import envs
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import base as rope_base
 from sglang.srt.layers.rotary_embedding import factory as rope_factory
@@ -161,6 +163,7 @@ class _LayerParityCase(CustomTestCase):
 
 class TestModernBertLocalLayerRope(_LayerParityCase):
     def test_matches_hf_past_the_window(self):
+        """A local layer rotates true positions past its window, as transformers does."""
         config = _config()
         # Clamping positions to the window is harmless up to its size, so only
         # the longer input can expose it.
@@ -171,6 +174,7 @@ class TestModernBertLocalLayerRope(_LayerParityCase):
 
 class TestModernBertLayerTypes(_LayerParityCase):
     def test_each_layer_follows_layer_types(self):
+        """Each layer takes its window and theta from its layer_types entry."""
         # No period describes this list, and transformers 5 writes new configs
         # without global_attn_every_n_layers.
         config = _config(
@@ -192,6 +196,7 @@ class TestModernBertLayerTypes(_LayerParityCase):
 
 class TestModernBertRopeType(_LayerParityCase):
     def test_unsupported_rope_type_is_refused(self):
+        """A scaled rope_type raises a ValueError that names the kind and the type."""
         yarn = dict(
             rope_type="yarn",
             factor=4.0,
@@ -208,6 +213,202 @@ class TestModernBertRopeType(_LayerParityCase):
             with self.subTest(layer_type=layer_type):
                 with self.assertRaisesRegex(ValueError, f"{layer_type}.*'yarn'"):
                     ModernBertModel(_config(rope_parameters=rope_parameters))
+
+
+class TestModernBertRopeOverride(_LayerParityCase):
+    """Each layer kind gets the theta its override names, and nothing else."""
+
+    def setUp(self):
+        super().setUp()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        config = _config()
+        config.architectures = ["ModernBertForMaskedLM"]
+        config.save_pretrained(self._tmp.name)
+
+    def _bases(self, override):
+        model_config = ModelConfig(
+            self._tmp.name, model_override_args=json.dumps(override)
+        )
+        model = ModernBertModel(model_config.hf_config)
+        bases = {}
+        for layer in model.encoder.layers:
+            kind = (
+                "full_attention"
+                if layer.attention.is_global_layer
+                else "sliding_attention"
+            )
+            bases.setdefault(kind, set()).add(float(layer.attention.rotary_emb.base))
+        return {kind: sorted(values) for kind, values in bases.items()}
+
+    def test_a_typed_per_kind_override_leaves_the_other_kind_alone(self):
+        """A per-kind override with its rope_type sets that kind's theta only."""
+        cases = {
+            "full only": (
+                {
+                    "rope_parameters": {
+                        "full_attention": {"rope_type": "default", "rope_theta": 200000}
+                    }
+                },
+                {"full_attention": [200000.0], "sliding_attention": [10000.0]},
+            ),
+            "sliding only": (
+                {
+                    "rope_parameters": {
+                        "sliding_attention": {
+                            "rope_type": "default",
+                            "rope_theta": 20000,
+                        }
+                    }
+                },
+                {"full_attention": [160000.0], "sliding_attention": [20000.0]},
+            ),
+            "both": (
+                {
+                    "rope_parameters": {
+                        "full_attention": {
+                            "rope_type": "default",
+                            "rope_theta": 200000,
+                        },
+                        "sliding_attention": {
+                            "rope_type": "default",
+                            "rope_theta": 20000,
+                        },
+                    }
+                },
+                {"full_attention": [200000.0], "sliding_attention": [20000.0]},
+            ),
+        }
+        for name, (override, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self._bases(override), expected)
+
+    def test_a_theta_only_override_is_refused_with_instructions(self):
+        """A per-kind dict without a rope_type raises and says to add one."""
+        for layer_type in ("full_attention", "sliding_attention"):
+            override = {"rope_parameters": {layer_type: {"rope_theta": 200000}}}
+            with self.subTest(layer_type=layer_type):
+                with self.assertRaisesRegex(ValueError, f"{layer_type}.*rope_type"):
+                    self._bases(override)
+
+    def test_a_scalar_theta_overrides_the_per_kind_dict(self):
+        """A legacy scalar key in the override sets its own kind's theta."""
+        cases = {
+            "global": (
+                {"global_rope_theta": 200000},
+                {"full_attention": [200000.0], "sliding_attention": [10000.0]},
+            ),
+            "local": (
+                {"local_rope_theta": 20000},
+                {"full_attention": [160000.0], "sliding_attention": [20000.0]},
+            ),
+        }
+        for name, (override, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self._bases(override), expected)
+
+    def test_a_kind_without_a_theta_names_itself(self):
+        """An override that drops a kind's rope_theta fails with a readable error."""
+        override = {"rope_parameters": {"full_attention": {"rope_type": "default"}}}
+        with self.assertRaisesRegex(ValueError, "full_attention.*rope_theta"):
+            self._bases(override)
+
+    def test_a_scaled_rope_under_the_legacy_key_is_refused(self):
+        """An override that spells YaRN as `type` is refused, not ignored."""
+        for layer_type in ("full_attention", "sliding_attention"):
+            override = {
+                "rope_parameters": {
+                    layer_type: {"type": "yarn", "factor": 2.0, "rope_theta": 10000.0}
+                }
+            }
+            with self.subTest(layer_type=layer_type):
+                with self.assertRaisesRegex(ValueError, f"{layer_type}.*'yarn'"):
+                    self._bases(override)
+
+    def test_a_legacy_rope_scaling_yarn_in_config_json_is_refused(self):
+        """A config with the scalar thetas and rope_scaling yarn is refused, not defaulted."""
+        config = _config()
+        config.architectures = ["ModernBertForMaskedLM"]
+        with tempfile.TemporaryDirectory() as model_path:
+            config.save_pretrained(model_path)
+            with open(f"{model_path}/config.json") as handle:
+                saved = json.load(handle)
+            saved.pop("rope_parameters", None)
+            saved["global_rope_theta"] = 160000.0
+            saved["local_rope_theta"] = 10000.0
+            saved["rope_scaling"] = {"type": "yarn", "factor": 2.0}
+            with open(f"{model_path}/config.json", "w") as handle:
+                json.dump(saved, handle)
+            # Loading applies rope_scaling over the default dicts and leaves both
+            # keys behind: rope_type says default while type says yarn.
+            model_config = ModelConfig(model_path)
+            full = model_config.hf_config.rope_parameters["full_attention"]
+            self.assertEqual(full["rope_type"], "default")
+            self.assertEqual(full["type"], "yarn")
+            with self.assertRaisesRegex(ValueError, "full_attention.*'yarn'"):
+                ModernBertModel(model_config.hf_config)
+
+    def test_a_theta_only_override_on_a_yarn_checkpoint_is_refused(self):
+        """A theta-only override cannot strip a checkpoint's YaRN type."""
+        yarn = {
+            "rope_type": "yarn",
+            "factor": 2.0,
+            "rope_theta": 160000.0,
+            "original_max_position_embeddings": 64,
+        }
+        config = _config(
+            rope_parameters={
+                "full_attention": dict(yarn),
+                "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+            }
+        )
+        config.architectures = ["ModernBertForMaskedLM"]
+        with tempfile.TemporaryDirectory() as model_path:
+            config.save_pretrained(model_path)
+            override = {"rope_parameters": {"full_attention": {"rope_theta": 200000}}}
+            model_config = ModelConfig(
+                model_path, model_override_args=json.dumps(override)
+            )
+            self.assertNotIn(
+                "rope_type", model_config.hf_config.rope_parameters["full_attention"]
+            )
+            with self.assertRaisesRegex(ValueError, "full_attention.*rope_type"):
+                ModernBertModel(model_config.hf_config)
+
+
+class TestModernBertContextLength(_LayerParityCase):
+    """A longer resolved context reaches the layer's rope table."""
+
+    def test_a_layer_runs_past_max_position_embeddings(self):
+        """With context_len 96 the layer matches transformers at 96 tokens."""
+        config = _config()
+        config.architectures = ["ModernBertForMaskedLM"]
+        with tempfile.TemporaryDirectory() as model_path:
+            config.save_pretrained(model_path)
+            # Only the variable may widen the context here: the CI switch that
+            # also allows it is off, so this fails if the variable stops working.
+            with (
+                envs.SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN.override(True),
+                envs.SGLANG_IS_IN_CI.override(False),
+            ):
+                model_config = ModelConfig(model_path, context_length=96)
+            resolved = model_config.hf_config
+            # A checkpoint carries no attention implementation; the mask
+            # builder reads it to decide which mask to materialize.
+            resolved._attn_implementation = "sdpa"
+            self.assertEqual(resolved.context_len, 96)
+            self.assertEqual(resolved.max_position_embeddings, 64)
+            for layer_id in (0, LOCAL_LAYER):
+                with self.subTest(layer_id=layer_id):
+                    self._assert_layer_matches_hf(resolved, layer_id, 96)
+
+    def test_a_direct_config_sizes_the_table_from_max_sequence_length(self):
+        """A directly built config sizes both tables from max_sequence_length."""
+        config = _config(max_sequence_length=96)
+        self.assertFalse(hasattr(config, "context_len"))
+        for layer_id in (0, LOCAL_LAYER):
+            with self.subTest(layer_id=layer_id):
+                self._assert_layer_matches_hf(config, layer_id, 96)
 
 
 class TestModernBertGatedMlpShard(CustomTestCase):
@@ -233,11 +434,13 @@ class TestModernBertGatedMlpShard(CustomTestCase):
             return param.detach().clone()
 
     def test_single_rank_keeps_the_fused_layout(self):
+        """At tp=1 the loaded weight equals the checkpoint's fused tensor."""
         torch.testing.assert_close(
             self._loaded_local_weight(tp_size=1, tp_rank=0), self.weight
         )
 
     def test_each_rank_holds_both_halves(self):
+        """At tp=2 each rank holds its slice of the input half and of the gate half."""
         intermediate = self.config.intermediate_size
         shard = intermediate // 2
         for tp_rank in (0, 1):
@@ -255,6 +458,7 @@ class TestModernBertDefaultFlags(CustomTestCase):
         _use_native_rope(self)
 
     def test_default_flags_pass_the_hybrid_swa_split_check(self):
+        """The default flags resolve to one KV pool that fits every built layer."""
         config = _config()
         config.architectures = ["ModernBertForMaskedLM"]
         with tempfile.TemporaryDirectory() as model_path:
@@ -292,6 +496,23 @@ class TestModernBertDefaultFlags(CustomTestCase):
             # repeat request cannot hit a prefix (the pool itself needs a GPU).
             publish(server_args, role="scheduler")
             self.assertTrue(get_memory().disable_radix_cache)
+
+
+class TestModernBertHierarchicalCache(CustomTestCase):
+    def test_hierarchical_cache_is_refused_at_startup(self):
+        """--enable-hierarchical-cache stops resolution; the plain launch resolves."""
+        config = _config()
+        config.architectures = ["ModernBertForMaskedLM"]
+        with tempfile.TemporaryDirectory() as model_path:
+            config.save_pretrained(model_path)
+            refused = ServerArgs(
+                model_path=model_path, device="cpu", enable_hierarchical_cache=True
+            )
+            with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+                refused.resolve_once()
+            plain = ServerArgs(model_path=model_path, device="cpu")
+            plain.resolve_once()
+            self.assertTrue(resolving_view(plain).disable_radix_cache)
 
 
 if __name__ == "__main__":

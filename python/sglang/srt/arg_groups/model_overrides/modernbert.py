@@ -1,17 +1,22 @@
 """Config-time override declarations for ModernBERT.
 
 Architectures: ModernBertModel, ModernBertForMaskedLM.
-
-The sliding window runs inside the attention module and every RadixAttention is
-built on the full KV pool, so a hybrid-SWA split would put the local layers in a
-window pool they never write.
 """
 
-from typing import Any
+from sglang.srt.arg_groups.model_override_base import MODEL_OVERRIDES
 
-from sglang.srt.arg_groups.model_override_base import _register_for
-
-
-@_register_for("ModernBertModel", "ModernBertForMaskedLM")
-def _modernbert_overrides(server_args: Any, hf_config: Any) -> dict[str, Any]:
-    return {"disable_hybrid_swa_memory": True}
+# One KV pool and no prefix cache: the window runs inside the attention module, so
+# the local layers never write a window pool and cannot see a cached prefix. Declared
+# here because the --enable-hierarchical-cache check runs before the embedding spec.
+MODEL_OVERRIDES.update(
+    {
+        "ModernBertModel": {
+            "disable_hybrid_swa_memory": True,
+            "disable_radix_cache": True,
+        },
+        "ModernBertForMaskedLM": {
+            "disable_hybrid_swa_memory": True,
+            "disable_radix_cache": True,
+        },
+    }
+)

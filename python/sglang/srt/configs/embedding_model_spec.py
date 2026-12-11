@@ -239,14 +239,7 @@ def _embedding_nemotron3_spec() -> EmbeddingModelSpec:
 
 
 def _modernbert_spec() -> EmbeddingModelSpec:
-    """ModernBERT windows inside its attention module.
-
-    The local layers run SDPA over the current extend batch and never read the
-    KV pool, so a cached prefix or a prefill chunk leaves them blind to the
-    tokens outside it. `safe_disable_kv_cache` stays off: the global layers do
-    read the pool. `auto_enable_embedding` stays off too, because ModelConfig
-    already serves this architecture as non-generative.
-    """
+    """ModernBERT windows inside its attention module."""
     return EmbeddingModelSpec(
         family="modernbert",
         task=EmbeddingTask.EMBED,
@@ -263,6 +256,11 @@ def _modernbert_spec() -> EmbeddingModelSpec:
         auto_enable_embedding=False,
         bidirectional_attention=True,
         bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
+        # The local layers run SDPA over the current extend batch and never read
+        # the KV pool, so a cached prefix or a prefill chunk would leave them
+        # blind to the tokens outside it. The global layers do read the pool, so
+        # safe_disable_kv_cache stays off, and auto_enable_embedding stays off
+        # because ModelConfig already serves this architecture as non-generative.
         safe_disable_radix_cache=True,
         safe_disable_chunked_prefill=True,
     )
