@@ -3,7 +3,13 @@
 Architectures: ModernBertModel, ModernBertForMaskedLM.
 """
 
-from sglang.srt.arg_groups.model_override_base import MODEL_OVERRIDES
+from typing import Any
+
+from sglang.srt.arg_groups.model_override_base import (
+    MODEL_OVERRIDES,
+    _register_for,
+    resolving_view,
+)
 
 # One KV pool and no prefix cache: the window runs inside the attention module, so
 # the local layers never write a window pool and cannot see a cached prefix. Declared
@@ -20,3 +26,18 @@ MODEL_OVERRIDES.update(
         },
     }
 )
+
+
+@_register_for("ModernBertModel", "ModernBertForMaskedLM")
+def _modernbert_overrides(server_args: Any, hf_config: Any) -> dict:
+    """Name ModernBERT when a flag it forces off collides with the user's."""
+    cfg = resolving_view(server_args)
+    if cfg.enable_hierarchical_cache:
+        # HiCache extends the radix cache this model declares off; the generic
+        # check names only the flag it forced, not the model that forced it.
+        raise ValueError(
+            "ModernBERT has no usable prefix cache: its local layers window "
+            "inside the attention module, so it runs with --disable-radix-cache "
+            "and does not support --enable-hierarchical-cache."
+        )
+    return {}

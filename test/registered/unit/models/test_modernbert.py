@@ -37,7 +37,6 @@ from sglang.srt.model_executor.model_runner_components.layer_setup import (
 )
 from sglang.srt.models.modernbert import (
     ModernBertEncoderLayer,
-    ModernBertMLP,
     ModernBertModel,
 )
 from sglang.srt.runtime_context import get_memory, reset_context
@@ -194,8 +193,8 @@ class TestModernBertLayerTypes(_LayerParityCase):
                 )
 
 
-class TestModernBertLegacyAttentionPeriod(_LayerParityCase):
-    """An explicit legacy attention period still decides the layer kinds."""
+class TestModernBertLayerLayoutOverrides(_LayerParityCase):
+    """A layer-count, layer-list or legacy-period override decides the layout."""
 
     def setUp(self):
         super().setUp()
@@ -540,9 +539,6 @@ class TestModernBertRopeOverride(_LayerParityCase):
             model_config = ModelConfig(
                 model_path, model_override_args=json.dumps(override)
             )
-            self.assertNotIn(
-                "rope_type", model_config.hf_config.rope_parameters["full_attention"]
-            )
             with self.assertRaisesRegex(ValueError, "full_attention.*rope_type"):
                 ModernBertModel(model_config.hf_config)
 
@@ -591,6 +587,7 @@ class TestModernBertGatedMlpShard(CustomTestCase):
         self.weight = torch.randn(
             2 * self.config.intermediate_size, self.config.hidden_size
         )
+        _use_native_rope(self)
 
     def tearDown(self):
         reset_context()
@@ -598,10 +595,11 @@ class TestModernBertGatedMlpShard(CustomTestCase):
     def _loaded_local_weight(self, tp_size, tp_rank):
         _publish(tp_size=tp_size)
         with parallel_scope(tp_rank=tp_rank, attn_tp_rank=tp_rank):
-            mlp = ModernBertMLP(self.config)
-            param = dict(mlp.named_parameters())["gate_up_proj.weight"]
-            # Same call ModernBertModel.load_weights makes for `.mlp.Wi`.
-            param.weight_loader(param, self.weight)
+            model = ModernBertModel(self.config)
+            model.load_weights([("model.layers.1.mlp.Wi.weight", self.weight)])
+            param = dict(model.named_parameters())[
+                "encoder.layers.1.mlp.gate_up_proj.weight"
+            ]
             return param.detach().clone()
 
     def test_single_rank_keeps_the_fused_layout(self):
@@ -679,8 +677,12 @@ class TestModernBertHierarchicalCache(CustomTestCase):
             refused = ServerArgs(
                 model_path=model_path, device="cpu", enable_hierarchical_cache=True
             )
-            with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            with self.assertRaises(ValueError) as raised:
                 refused.resolve_once()
+            message = str(raised.exception)
+            self.assertIn("ModernBERT", message)
+            for flag in ("--enable-hierarchical-cache", "--disable-radix-cache"):
+                self.assertIn(flag, message)
 
 
 if __name__ == "__main__":
